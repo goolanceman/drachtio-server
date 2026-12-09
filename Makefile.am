@@ -31,7 +31,7 @@ drachtio_LDADD= ${srcdir}/deps/sofia-sip/libsofia-sip-ua/.libs/libsofia-sip-ua.a
 
 if LINUX
 drachtio_CPPFLAGS += -Wno-stringop-overflow
-drachtio_LDADD += -lboost_thread -lboost_system -lboost_log -lboost_filesystem \
+drachtio_LDADD += -lboost_thread -lboost_log -lboost_filesystem \
 	${srcdir}/deps/prometheus-cpp/build/lib/libprometheus-cpp-pull.a \
 	${srcdir}/deps/prometheus-cpp/build/lib/libprometheus-cpp-core.a \
 	-lrt
@@ -39,7 +39,7 @@ endif
 
 if OSX
 drachtio_LDADD += -L/opt/homebrew/opt/openssl@3/lib -lboost_thread-mt \
-    -lboost_system-mt -lboost_log-mt \
+    -lboost_log-mt \
     -lboost_filesystem \
     ${srcdir}/deps/prometheus-cpp/build/lib/libprometheus-cpp-pull.a  \
     ${srcdir}/deps/prometheus-cpp/build/lib/libprometheus-cpp-core.a
@@ -98,8 +98,8 @@ ${srcdir}/deps/jansson/src/.libs/libjansson.a:
 
 ${srcdir}/deps/prometheus-cpp/build/lib/libprometheus-cpp-core.a ${srcdir}/deps/prometheus-cpp/build/lib/libprometheus-cpp-pull.a:
 	cd ${srcdir}/deps/prometheus-cpp && mkdir -p build && cd build  && \
-	cmake .. -DBUILD_SHARED_LIBS=OFF -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_PREFIX=`pwd` && \
+	cmake .. -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DBUILD_SHARED_LIBS=OFF -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_PREFIX=`pwd` && \
 	$(MAKE) && make install
 
 ${srcdir}/deps/hiredis/libhiredis.a:
-	cd ${srcdir}/deps/hiredis && cmake -DBUILD_SHARED_LIBS=OFF -DENABLE_SSL=ON . && $(MAKE)
+	cd ${srcdir}/deps/hiredis && cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DBUILD_SHARED_LIBS=OFF -DENABLE_SSL=ON . && $(MAKE)

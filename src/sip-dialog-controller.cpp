@@ -45,6 +45,26 @@ namespace {
 
     const char* envSupportBestEffortTls = std::getenv("DRACHTIO_SUPPORT_BEST_EFFORT_TLS");
 
+    /**
+     * The TCP/TLS connection a request arrived on has closed (e.g. the peer reset it after
+     * our 183). RFC 3261 18.2.2 says to send the response on a new connection to the Via
+     * sent-by address, which sofia does; here we only pick our own transport of the same
+     * protocol for the Contact header. Returns nullptr for UDP and WS/WSS (a browser
+     * cannot accept a connection), in which case the response cannot be sent.
+     */
+    std::shared_ptr<drachtio::SipTransport> transportForNewConnection(sip_t const* sip, int code) {
+        if (!sip || !sip->sip_via) return nullptr;
+        const char* proto = sip_via_transport(sip->sip_via);
+        if (!proto || (strcasecmp(proto, "tcp") && strcasecmp(proto, "tls"))) return nullptr;
+        const char* host = sip->sip_via->v_received ? sip->sip_via->v_received : sip->sip_via->v_host;
+        auto p = drachtio::SipTransport::findAppropriateTransport(host, proto);
+        if (p) {
+            DR_LOG(drachtio::log_warning) << "SipDialogController::doRespondToSipRequest - connection for request has closed, sending "
+                << code << " on a new connection to Via sent-by " << sip->sip_call_id->i_id << " " << sip->sip_cseq->cs_seq;
+        }
+        return p;
+    }
+
     std::string combineCallIdAndCSeq(nta_outgoing_t* orq) {
         string callIdAndCSeq = nta_outgoing_call_id(orq);
         callIdAndCSeq.append(" ");
@@ -928,6 +948,23 @@ namespace drachtio {
             transactionId = iip->getTransactionId() ;   
             dlg = iip->dlg() ;   
 
+            /* A UAS retransmits its 2xx until the ACK arrives, over reliable transports too
+               (RFC 3261 13.3.1.4). On UDP m_timerDHandler absorbs it above, but on TCP/TLS a
+               copy that arrives before the application has sent the ACK would re-run dialog
+               creation below: the duplicate insert fails, the app transaction (removed on the
+               first 2xx) can no longer be found, and the dialog is dropped from the client
+               controller, so the peer's later BYE gets a 481. The ACK the app is about to send
+               answers every copy, so drop it. */
+            if (sip->sip_cseq->cs_method == sip_method_invite && 200 == sip->sip_status->st_status &&
+                200 == dlg->getSipStatus()) {
+                const char* rtag = nta_leg_get_rtag(iip->leg()) ;
+                if (rtag && sip->sip_to->a_tag && 0 == strcmp(rtag, sip->sip_to->a_tag)) {
+                    DR_LOG(log_info) << "SipDialogController::processResponseOutsideDialog - discarding 200 OK retransmitted before the ACK was sent, callid: " <<
+                        sip->sip_call_id->i_id ;
+                    msg_destroy( msg ) ;
+                    return 0 ;
+                }
+            }
 
             //update dialog variables            
             dlg->setSipStatus( sip->sip_status->st_status ) ;
@@ -1212,8 +1249,9 @@ namespace drachtio {
             sip_t *sip = sip_object( msg );
 
             tport_t *tp = nta_incoming_transport(m_agent, irq, msg) ; 
+            std::shared_ptr<SipTransport> pNewConnection = tp ? nullptr : transportForNewConnection(sip, code);
 
-            if (!tp || tport_is_shutdown(tp)) {
+            if (!tp && !pNewConnection) {
                 failMsg = "transport for response has been shutdown or closed";
                 DR_LOG(log_error) << "SipDialogController::doRespondToSipRequest - unable to forward response as transport has been closed or shutdown "
                     << sip->sip_call_id->i_id << " " << sip->sip_cseq->cs_seq;
@@ -1227,9 +1265,7 @@ namespace drachtio {
                 // prematurely, then su_free(home, irq) becomes a UAF).
             }
             else {
-                tport_t *tport = tport_parent( tp ) ;
-
-                pSelectedTransport = SipTransport::findTransport( tport ) ;
+                pSelectedTransport = tp ? SipTransport::findTransport( tport_parent( tp ) ) : pNewConnection ;
                 if (!pSelectedTransport) {
                     bSentOK = false;
                     failMsg = "Unable to find transport for transaction";
@@ -1242,7 +1278,7 @@ namespace drachtio {
 
                     pSelectedTransport->getDescription(transportDesc);
 
-                    tport_unref( tp ) ;
+                    if (tp) tport_unref( tp ) ;
             
                     //create tags for headers
                     tags = makeTags( headers, transportDesc,
@@ -1276,7 +1312,7 @@ namespace drachtio {
 
                 sip_contact_t* contact = sip->sip_contact ;
                 if( contact ) {
-                    if( !tport_is_dgram(tp) /*&& NULL != strstr( contact->m_url->url_host, ".invalid") */) {
+                    if( tp && !tport_is_dgram(tp) /*&& NULL != strstr( contact->m_url->url_host, ".invalid") */) {
                         bool add = true ;
                         unsigned long expires = 0 ;
 
@@ -1355,7 +1391,8 @@ namespace drachtio {
             msg_t* msg = nta_incoming_getrequest( irq ) ;   //allocates a reference
             sip_t *sip = sip_object( msg );
             tport_t *tp = nta_incoming_transport(m_agent, irq, msg) ;
-            if (!tp || tport_is_shutdown(tp)) {
+            std::shared_ptr<SipTransport> pNewConnection = tp ? nullptr : transportForNewConnection(sip, code);
+            if (!tp && !pNewConnection) {
               failMsg = "transport for response has been shutdown or closed";
               DR_LOG(log_error) << "SipDialogController::doRespondToSipRequest - unable to forward response as transport has been closed or shutdown "
                   << sip->sip_call_id->i_id << " " << sip->sip_cseq->cs_seq;
@@ -1364,13 +1401,11 @@ namespace drachtio {
               msg_destroy(msg);
             }
             else {
-              tport_t *tport = tport_parent( tp ) ;
-
-              pSelectedTransport = SipTransport::findTransport( tport ) ;
+              pSelectedTransport = tp ? SipTransport::findTransport( tport_parent( tp ) ) : pNewConnection ;
               assert(pSelectedTransport); 
               pSelectedTransport->getDescription(transportDesc);
 
-              tport_unref( tp ) ;
+              if (tp) tport_unref( tp ) ;
               //create tags for headers
               tags = makeTags( headers, transportDesc,
                 pSelectedTransport->hasExternalIp() ? pSelectedTransport->getExternalIp().c_str() : NULL) ;
@@ -1405,8 +1440,9 @@ namespace drachtio {
                 sip_t *sip = sip_object( msg );
 
                 tport_t *tp = nta_incoming_transport(m_agent, irq, msg) ;
+                std::shared_ptr<SipTransport> pNewConnection = tp ? nullptr : transportForNewConnection(sip, code);
                 dialogId = dlg->getDialogId();
-                if (!tp || tport_is_shutdown(tp)) {
+                if (!tp && !pNewConnection) {
                     failMsg = "transport for response has been shutdown or closed";
                     DR_LOG(log_error) << "SipDialogController::doRespondToSipRequest - unable to forward response as transport has been closed or shutdown "
                         << sip->sip_call_id->i_id << " " << sip->sip_cseq->cs_seq;
@@ -1422,9 +1458,7 @@ namespace drachtio {
                     msg_destroy(msg);
                 }
                 else {
-                    tport_t *tport = tport_parent( tp ) ;
-
-                    pSelectedTransport = SipTransport::findTransport( tport ) ;
+                    pSelectedTransport = tp ? SipTransport::findTransport( tport_parent( tp ) ) : pNewConnection ;
                     assert(pSelectedTransport); 
 
                     pSelectedTransport->getContactUri(contact, true);
@@ -1443,7 +1477,7 @@ namespace drachtio {
 
                     pSelectedTransport->getDescription(transportDesc);
 
-                    tport_unref( tp ) ;
+                    if (tp) tport_unref( tp ) ;
             
                     //create tags for headers
                     tags = makeTags( headers, transportDesc,
@@ -1826,7 +1860,7 @@ namespace drachtio {
                   client_ptr client = m_pClientController->findClientForNetTransaction(p->getTransactionId());
                   if(client) {
                       void (BaseClient::*fn)(const string&, const string&, const SipMsgData_t&) = &BaseClient::sendSipMessageToClient;
-                      m_pClientController->getIOService().post( std::bind(fn, client, p->getTransactionId(), encodedMessage, meta)) ;
+                      boost::asio::post( m_pClientController->getIOContext(), std::bind(fn, client, p->getTransactionId(), encodedMessage, meta)) ;
                   }
 
                   STATS_COUNTER_INCREMENT(STATS_COUNTER_SIP_RESPONSES_OUT, {{"method", sip->sip_request->rq_method_name},{"code", "200"}})
