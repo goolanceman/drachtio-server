@@ -2375,6 +2375,42 @@ namespace drachtio {
             msg_destroy(msg);                               // releases reference
 
             m_pClientController->route_request_inside_invite( encodedMessage, meta, irq, sip, iip->getTransactionId(), dlg->getDialogId() ) ;
+
+            // The app answered 200 but sofia held it behind an un-PRACKed reliable 1xx, so the
+            // caller got 487 and has no dialog, while the app (told the 200 was sent) does. The
+            // app ignores a CANCEL after its final response, so send it a BYE for that dialog
+            // (not on the wire) and drop the dialog; otherwise its other leg is never released.
+            if( dlg->getInviteIrq() == irq ) {
+                nta_leg_t* leg = const_cast<nta_leg_t *>(dlg->getNtaLeg()) ;
+                msg_t* bye = leg ? nta_msg_create( m_pController->getAgent(), 0 ) : NULL ;
+                sip_t* byeSip = bye ? sip_object( bye ) : NULL ;
+                if( byeSip &&
+                    0 == nta_msg_request_complete( bye, leg, SIP_METHOD_BYE, NULL ) &&
+                    sip_add_tl( bye, byeSip, SIPTAG_REASON_STR("SIP ;cause=487 ;text=\"CANCEL while 200 OK held for PRACK\""), TAG_END() ) >= 0 &&
+                    sip_complete_message( bye ) >= 0 && msg_serialize( bye, NULL ) >= 0 && msg_prepare( bye ) >= 0 ) {
+
+                    msg_t* req = nta_incoming_getrequest( irq ) ;  // adds a reference
+                    if( req ) {
+                        msg_set_address( bye, msg_addr( req ), msg_addrinfo( req )->ai_addrlen ) ;
+                        msg_destroy( req ) ;
+                    }
+
+                    DR_LOG(log_warning) << "SipDialogController::processCancelOrAck - CANCEL while 200 OK held for PRACK; "
+                        "sending BYE to client and clearing dialog " << dlg->getDialogId() ;
+
+                    string encodedBye ;
+                    EncodeStackMessage( byeSip, encodedBye ) ;
+                    SipMsgData_t byeMeta( bye, irq, "network" ) ;
+                    m_pController->getClientController()->route_request_inside_dialog( encodedBye, byeMeta, byeSip, "unsolicited", dlg->getDialogId() ) ;
+                }
+                else {
+                    DR_LOG(log_error) << "SipDialogController::processCancelOrAck - failed to build BYE for client, clearing dialog " << dlg->getDialogId() ;
+                }
+                if( bye ) msg_destroy( bye ) ;
+
+                this->clearSipTimers( dlg ) ;
+                SD_Clear( m_dialogs, dlg ) ;
+            }
             
             //TODO: sofia has already sent 200 OK to cancel and 487 to INVITE.  Do we need to keep this irq around?
             //addIncomingRequestTransaction( irq, transactionId) ;
