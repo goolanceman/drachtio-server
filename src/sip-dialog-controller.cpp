@@ -29,6 +29,8 @@ THE SOFTWARE.
 
 #include <sofia-sip/su_alloc.h>
 #include <sofia-sip/tport.h>
+#include <sofia-sip/msg_addr.h>
+#include <sofia-sip/sip_header.h>
 
 namespace drachtio {
     class SipDialogController ;
@@ -1735,9 +1737,31 @@ namespace drachtio {
             // we can get an rc=0 from nta_incoming_treply above, but have it actually fail
             // in the case of a websocket that closed immediately after sending us a BYE
             if (msg) {
-                sip_t *sip = sip_object( msg );
+                // A 2xx held behind an un-PRACKed reliable 1xx (RFC 3262 3) is returned before sofia
+                // completes and serializes it on send, so only its start line is chained. Report a
+                // completed copy, addressed to the request source, and leave the queued original alone.
+                msg_t* sent = msg ;
+                sip_t* held = sip_object( msg );
+                if( held && held->sip_status && !held->sip_status->st_common->h_succ ) {
+                    msg_t* copy = msg_dup( msg ) ;
+                    if( copy && sip_complete_message( copy ) >= 0 && msg_serialize( copy, NULL ) >= 0 && msg_prepare( copy ) >= 0 ) {
+                        msg_t* req = nta_incoming_getrequest( irq ) ;  // adds a ref
+                        if( req ) {
+                            msg_set_address( copy, msg_addr( req ), msg_addrinfo( req )->ai_addrlen ) ;
+                            msg_destroy( req ) ;
+                        }
+                        sent = copy ;
+                        DR_LOG(log_info) << "SipDialogController::doRespondToSipRequest - " << code <<
+                            " held until reliable provisional is PRACKed; reporting completed copy, irq " << std::hex << (void*) irq ;
+                    }
+                    else if( copy ) {
+                        msg_destroy( copy ) ;
+                    }
+                }
+
+                sip_t *sip = sip_object( sent );
                 EncodeStackMessage( sip, encodedMessage ) ;
-                SipMsgData_t meta( msg, irq, "application" ) ;
+                SipMsgData_t meta( sent, irq, "application" ) ;
 
                 STATS_COUNTER_INCREMENT(STATS_COUNTER_SIP_RESPONSES_OUT, {
                     {"method", sip->sip_cseq->cs_method_name},
@@ -1750,12 +1774,13 @@ namespace drachtio {
                 m_pController->getClientController()->route_api_response( clientMsgId, "OK", data) ;
 
                 if( iip && code >= 300 && !isUpdate) {
-                    Cdr::postCdr( std::make_shared<CdrStop>( msg, "application", Cdr::call_rejected ) );
+                    Cdr::postCdr( std::make_shared<CdrStop>( sent, "application", Cdr::call_rejected ) );
                 }
                 else if (iip && code == 200 && !isUpdate) {
-                    Cdr::postCdr( std::make_shared<CdrStart>( msg, "application", Cdr::uas ) );                
+                    Cdr::postCdr( std::make_shared<CdrStart>( sent, "application", Cdr::uas ) );                
                 }
 
+                if( sent != msg ) msg_destroy( sent ) ;
                 msg_destroy(msg) ;      // release the ref                          
             }
             else {
