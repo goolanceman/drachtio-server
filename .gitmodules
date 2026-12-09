@@ -3,7 +3,7 @@
 	url = https://github.com/jupp0r/prometheus-cpp.git
 [submodule "deps/sofia-sip"]
 	path = deps/sofia-sip
-	url = https://github.com/davehorton/sofia-sip.git
+	url = https://github.com/goolanceman/sofia-sip.git
 	branch = main
 [submodule "deps/cpp-bredis"]
 	path = deps/cpp-bredis
