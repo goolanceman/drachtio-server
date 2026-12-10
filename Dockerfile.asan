@@ -1,0 +1,45 @@
+FROM debian:bookworm AS builder
+
+ARG BUILD_CPUS=2
+ARG DRACHTIO_VERSION=asan
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates gcc g++ make build-essential cmake git autoconf automake curl \
+    libtool libtool-bin libssl-dev libcurl4-openssl-dev zlib1g-dev \
+    libgoogle-perftools-dev libboost-all-dev \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY . /usr/src/drachtio
+WORKDIR /usr/src/drachtio
+
+# The build uses the checkout supplied in the Docker context. Git metadata is
+# unnecessary because build-asan.sh supplies DRACHTIO_VERSION explicitly.
+RUN rm -rf .git deps/sofia-sip/.git \
+ && ./bootstrap.sh \
+ && mkdir build && cd build \
+ && ../configure --enable-tcmalloc=no CPPFLAGS='-DNDEBUG' \
+      CFLAGS='-O1 -g -fsanitize=address -fno-omit-frame-pointer' \
+      CXXFLAGS='-O1 -g -fsanitize=address -fno-omit-frame-pointer' \
+      LDFLAGS='-fsanitize=address -static-libasan' \
+ && make -j${BUILD_CPUS} MYVERSION="${DRACHTIO_VERSION}" \
+ && make install MYVERSION="${DRACHTIO_VERSION}" \
+ && ! ldd /usr/local/bin/drachtio | grep -q libasan
+
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates libssl3 libcurl4 libgoogle-perftools4 \
+    libboost-thread1.74.0 libboost-system1.74.0 libboost-log1.74.0 libboost-filesystem1.74.0 \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /usr/local/bin/drachtio /usr/local/bin/drachtio
+COPY --from=builder /usr/local/lib/ /usr/local/lib/
+COPY --from=builder /usr/src/drachtio/docker.drachtio.conf.xml /etc/drachtio.conf.xml
+COPY entrypoint.sh /entrypoint.sh
+
+ENV LD_LIBRARY_PATH=/usr/local/lib
+
+RUN chmod +x /entrypoint.sh
+VOLUME ["/config"]
+ENTRYPOINT ["/entrypoint.sh"]
+CMD ["drachtio"]
